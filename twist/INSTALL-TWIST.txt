@@ -1,0 +1,38 @@
+VODKA TWIST   /   Q25   /   WINDOWS x64
+Unofficial runtime and shader overlay for the VODKA v0.7.3 launcher.
+Requires a working v0.7.3 setup and your own game. No game or SDK files included.
+
+INSTALL
+1. Close the game and launcher. Open the folder containing vodka-launcher.exe,
+   vodka.exe and shader-replace. If your launcher uses a custom core path,
+   use the folder containing that vodka.exe for the runtime and shaders.
+2. Move your current vodka.exe and entire shader-replace folder to a backup
+   folder outside the install. Keep your launcher, runtime DLLs and saves.
+3. Extract the ZIP. Copy vodka.exe and the whole shader-replace folder into
+   the original core folder. Put Start-Twist.cmd beside vodka-launcher.exe.
+   Do not nest shader-replace inside another shader-replace folder.
+4. Start the launcher normally for your own CPU settings, or double-click
+   Start-Twist.cmd for the optional CPU preset. Press Play as usual.
+   If prompted to install an upstream update, it can replace Twist.
+
+TEST THE CPU PRESET
+Fully exit the launcher before using Start-Twist.cmd. Set Rendering threads
+to 8 and turn on Lazy Pipeline Compilation in the launcher. The preset uses
+all available cores, ten translation workers at normal priority, zero submit
+ahead and bounded pipeline prediction. It does not change Windows settings.
+It was measured on a Core Ultra 7 265K. Other CPUs can perform differently.
+First visits can stutter during shader compilation. The optional preset
+does not set your graphics settings. Frame generation requires compatible
+runtimes and game focus. This build does not install those components.
+
+ROLL BACK
+Close both programs. Move the Twist core and shader folder out of the install,
+restore the two backups and start the original launcher normally. Restore any
+launcher settings you changed. Your original launcher still uses its usual
+save location. Back up saves separately before testing.
+
+SOURCE AND LICENSE
+Modified 2026-12-14. GPL-3.0-or-later. See Twist-Licenses and
+https://github.com/Ty1an/Vodka-Twist/tree/twist-q25.1
+VODKA by skuza and contributors. Frame Warp based on tomk134/vodka-fw,
+Build 21. Independent community build. Unsigned Windows executable.

@@ -1,0 +1,9 @@
+19s press A 350
+78s stick r 0.56 0
+80s stick r 0 0
+83s stick r -0.56 0
+87s stick r 0 0
+90s stick r 0.56 0
+92s stick r 0 0
+95s stick r 0.76 0
+99s stick r 0 0
