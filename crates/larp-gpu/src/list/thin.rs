@@ -308,14 +308,14 @@ impl Front {
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
+            if !self.refs.is_empty() {
+                // Transfer the pins, reusing the front's allocation for the next chunk.
+                inner.refs.append(&mut self.refs);
             }
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = inner.trace_mut() {
@@ -1088,8 +1088,11 @@ impl Recording {
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
     fn run_inner(self: &Arc<Self>, worker: bool, slot: Option<usize>) -> Option<Arc<Self>> {
-        let demand_prio = slot.is_some() && priority_mode() == PriorityMode::Demand;
-        let active_epoch = slot.map(|s| (s, WORKER_SLOTS[s].begin_recording()));
+        // Only demand priority can boost an owner. Fixed-priority workers
+        // can skip publishing the token and both epoch increments.
+        let active_epoch = slot
+            .filter(|_| priority_mode() == PriorityMode::Demand)
+            .map(|s| (s, WORKER_SLOTS[s].begin_recording()));
         let _owner_guard = active_epoch.map(|(s, ep)| {
             let token = pack_owner(s, ep);
             self.owner.store(token, Release);
@@ -1099,8 +1102,7 @@ impl Recording {
                 token,
             }
         });
-        if demand_prio
-            && let Some((s, ep)) = active_epoch
+        if let Some((s, ep)) = active_epoch
             && self.required.load(Acquire)
             && SUBMITTING.load(Acquire) != 0
         {
@@ -1213,8 +1215,7 @@ impl Recording {
                 back = b as This;
             }
             // Self-boost between chunks if this recording became `required` mid-flight.
-            if demand_prio
-                && let Some((s, ep)) = active_epoch
+            if let Some((s, ep)) = active_epoch
                 && !WORKER_SLOTS[s].is_boosted()
                 && self.required.load(Acquire)
                 && SUBMITTING.load(Acquire) != 0
@@ -1511,8 +1512,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    // Common batches contain up to 32 lists. Larger batches can still spill.
+    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 32]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 32]>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -3348,6 +3350,16 @@ mod upload_tests {
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
+
+        // Keep the recording off the global queue until it is dropped.
+        let recording = list.thin.recording.as_ref().unwrap();
+        super::held(&recording.inner).scheduled = true;
+        let capacity = list.thin.refs.capacity();
+        list.thin.hand_over();
+        assert!(list.thin.refs.is_empty());
+        assert_eq!(list.thin.refs.capacity(), capacity);
+        list.thin.retain(dummy);
+        assert!(list.thin.refs.is_empty(), "the prior chunk still pins this object");
 
         // Simulate title releasing its own reference while the deferred recording is still live!
         assert_eq!(dummy_release(dummy), 1);

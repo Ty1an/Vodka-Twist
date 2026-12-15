@@ -1,0 +1,97 @@
+--- a/shaders/replace/34fb51b8a0312e82.compute.hlsl
++++ b/shaders/replace/34fb51b8a0312e82.compute.hlsl
+@@ -281,8 +281,6 @@
+     if (reprojInBounds)
+     {
+         float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+-        float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
+-        float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
+         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
+ 
+         // Reproject current position through previous view-projection to gauge parallax speed.
+@@ -313,12 +311,13 @@
+         float normalRejParam = asfloat(cbMain128.z);
+ 
+         // Vectorized 4-tap bilateral reprojection weights (Gather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)).
+-        int2 basePos = int2(prevPixF);
+-        int2 maxCoordI = int2(maxCoord);
+-        bool x0Ok = (basePos.x >= 0) & (basePos.x < maxCoordI.x);
+-        bool x1Ok = ((basePos.x + 1) >= 0) & ((basePos.x + 1) < maxCoordI.x);
+-        bool y0Ok = (basePos.y >= 0) & (basePos.y < maxCoordI.y);
+-        bool y1Ok = ((basePos.y + 1) >= 0) & ((basePos.y + 1) < maxCoordI.y);
++        // Match the gather footprint even for the left and top half-pixel.
++        int2 basePos = int2(floor(prevPixF));
++        int2 extent = int2(screenParams.xy);
++        bool x0Ok = (basePos.x >= 0) & (basePos.x < extent.x);
++        bool x1Ok = ((basePos.x + 1) >= 0) & ((basePos.x + 1) < extent.x);
++        bool y0Ok = (basePos.y >= 0) & (basePos.y < extent.y);
++        bool y1Ok = ((basePos.y + 1) >= 0) & ((basePos.y + 1) < extent.y);
+         bool4 tapValid = and(bool4(x0Ok & y1Ok, x1Ok & y1Ok, x1Ok & y0Ok, x0Ok & y0Ok), (gPrevDepth != 0.0f));
+ 
+         float invSafeZ = 1.0f / max(9.99999975e-06f, linearZ);
+@@ -333,6 +332,8 @@
+ 
+         if (normalRejParam > 0.0f)
+         {
++            float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
++            float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
+             float4 ex = mad(gPrevNormX, 2.0f, -1.0f);
+             float4 ey = mad(gPrevNormY, 2.0f, -1.0f);
+             float4 nz = 1.0f - abs(ex) - abs(ey);
+@@ -365,14 +366,6 @@
+ 
+             float4 depthPenalty = mad(-0.5f * saturate(64.0f * relDz), motionFactor, 1.0f);
+             float reprojConf = dot(reprojW, depthPenalty) * accNormalConf;
+-
+-            // Load previous exposure, previous diffuse history, and half-res bilateral AO.
+-            prevExp = asfloat(prevExpBuf.Load(srv_bias(2u)));
+-
+-            float4 gDiffR = prevDiffTex.GatherRed(s1, gatherUV);
+-            float4 gDiffG = prevDiffTex.GatherGreen(s1, gatherUV);
+-            float4 gDiffB = prevDiffTex.GatherBlue(s1, gatherUV);
+-            float3 prevDiff = weighted_gather_rgb(reprojW, gDiffR, gDiffG, gDiffB) * prevExp;
+ 
+             float3 cbMain512 = asfloat(cbMain_d[32].xyz);
+             float  useRoughDisocc = asfloat(cbMain_d[13].w); // +208 .w
+@@ -420,11 +413,22 @@
+             int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
+             blendFactor = 1.0f - (1.0f / (float)clampedHist);
+ 
+-            // Perceptually compressed HDR temporal blend for diffuse GI.
+-            float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
+-            float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
+-            float3 blended  = lerp(curComp, prevComp, blendFactor);
+-            diffOut = select(blended > 1.0f, blended * blended, blended);
++            // A rejected history contributes nothing to any of the three signals.
++            [branch] if (blendFactor > 0.0f)
++            {
++                prevExp = asfloat(prevExpBuf.Load(srv_bias(2u)));
++
++                float4 gDiffR = prevDiffTex.GatherRed(s1, gatherUV);
++                float4 gDiffG = prevDiffTex.GatherGreen(s1, gatherUV);
++                float4 gDiffB = prevDiffTex.GatherBlue(s1, gatherUV);
++                float3 prevDiff = weighted_gather_rgb(reprojW, gDiffR, gDiffG, gDiffB) * prevExp;
++
++                // Perceptually compressed HDR temporal blend for diffuse GI.
++                float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
++                float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
++                float3 blended  = lerp(curComp, prevComp, blendFactor);
++                diffOut = select(blended > 1.0f, blended * blended, blended);
++            }
+         }
+     }
+ 
+@@ -564,9 +568,10 @@
+             saturate((float)((cur16 >> 6u) & 31u) * 0.0322580636f),
+             saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f));
+ 
+-        if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
+-        {
+-            uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
++        [branch] if (blendFactor > 0.0f)
++        {
++            // Rounding near the bottom or right edge can land beyond the last texel.
++            uint2 prevHalfPix = min(uint2(round(prevPixF * 0.5f)), uint2(maxCoord) >> 1u);
+             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
+             float3 p = float3(
+                 saturate((float)(prev16 & 63u) * 0.0158730168f),

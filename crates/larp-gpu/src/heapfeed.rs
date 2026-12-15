@@ -1296,7 +1296,7 @@ static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
     cards_own: None,
 });
 
-/// Merges `cards_own` with every large `queued` write's title-address span (and
+/// Merges `cards_own` with the queued spans touching the small-write envelope (and
 /// any `extra` small-write spans) into sorted, disjoint non-bridgeable barrier
 /// ranges in `out`. Passing `out` to `coalesce_spans_into` guarantees no bridged
 /// gap can ever overwrite `cards_own` OR an adjacent large/overlapping write,
@@ -1305,15 +1305,15 @@ static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
 fn build_skip_ranges(
     cards_own: &[(usize, usize)],
     heap_start: usize,
-    queued: &[Queued],
+    queued_spans: &[(u64, u64, u64)],
     extra: &[ShardedSmallWrite],
     out: &mut Vec<(usize, usize)>,
 ) {
     out.clear();
     out.extend_from_slice(cards_own);
-    for q in queued {
-        let a = heap_start.saturating_add(q.at as usize);
-        let b = a.saturating_add(q.len as usize);
+    for &(lo, hi, _) in queued_spans {
+        let a = heap_start.saturating_add(lo as usize);
+        let b = heap_start.saturating_add(hi as usize);
         if a < b {
             out.push((a, b));
         }
@@ -1344,6 +1344,8 @@ fn build_skip_ranges(
 
 /// Each queued copy is (start, exclusive end, sequence number). Keep the
 /// actual queue in capture order and sort only the intersecting spans.
+/// Leave all spans touching [small_min, small_max) in `spans`, including
+/// copies entirely inside holes: those holes must never be bridged.
 /// Partitions `writes` in-place into:
 /// - `writes` (clean): small writes strictly disjoint from every large write in
 ///   `queued` AND from every write moved to `overlap_out`. These commute with
@@ -1810,13 +1812,19 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             *slot = Some(shard.lock().unwrap_or_else(|e| e.into_inner()));
         }
         let generation = next_generation();
-        let extra: usize = held[..shards.len()]
-            .iter()
-            .flatten()
-            .map(|s| s.queued.len())
-            .sum();
-        if extra != 0 {
-            feed_queued.reserve(extra);
+        let mut extra = 0;
+        let mut small = 0;
+        let mut largest = 0;
+        for s in held[..shards.len()].iter().flatten() {
+            extra += s.queued.len();
+            small += s.pending_small.len();
+            largest = largest.max(s.pending_small.len());
+        }
+        feed_queued.reserve(extra);
+        // Swap the sole producer's vector directly. For multiple producers
+        // reserve once while all announcement locks are held.
+        if small > largest {
+            sc.writes.reserve(small);
         }
         for (idx, slot) in held[..shards.len()].iter_mut().enumerate() {
             let Some(guard) = slot.as_mut() else {
@@ -1842,7 +1850,11 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             if !pending_small.is_empty() {
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
-                sc.writes.extend(pending_small.drain(..));
+                if small == largest {
+                    std::mem::swap(&mut sc.writes, pending_small);
+                } else {
+                    sc.writes.append(pending_small);
+                }
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;
@@ -3575,16 +3587,13 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             conflict_seqs,
             queued_spans,
         );
-        clear_submit_batch(queued_spans);
         if !writes.is_empty() {
-            // Merge `cards_own`, all large `queued` spans, and any `overlap_writes`
-            // spans into non-bridgeable barriers so every clean small write gets
-            // full `COALESCE_GAP` coalescing in one pass without ever crossing a
-            // large or overlapping write.
-            let barriers: &[(usize, usize)] = if max_gap == 0 || (queued.is_empty() && overlap_writes.is_empty()) {
+            // Only holes between small writes can be bridged. Reuse the
+            // envelope filter above instead of reading the full queue again.
+            let barriers: &[(usize, usize)] = if max_gap == 0 || queued_spans.is_empty() {
                 cards_own_slice
             } else {
-                build_skip_ranges(cards_own_slice, heap_start, &queued, overlap_writes, skip_ranges);
+                build_skip_ranges(cards_own_slice, heap_start, queued_spans, overlap_writes, skip_ranges);
                 skip_ranges.as_slice()
             };
             flush_sharded_batch(
@@ -3601,6 +3610,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 &mut made,
             );
         }
+        clear_submit_batch(queued_spans);
         if !overlap_writes.is_empty() {
             // Only the rare small writes that literally overlap a large write
             // are epoch-partitioned around conflicting `q.seq`s with `max_gap = 0`.
@@ -4098,6 +4108,27 @@ mod coalesce_tests {
             assert_eq!(overlap, moved, "overlaps in round {round}");
             assert!(boundaries.iter().copied().eq(expected_seqs), "boundaries in round {round}");
         }
+    }
+
+    #[test]
+    fn queued_copy_inside_a_hole_blocks_bridging_but_exterior_copies_do_not() {
+        let mut writes: Vec<_> = [32, 64, 96].into_iter()
+            .map(|at| ShardedSmallWrite { at, len: 16, ..Default::default() })
+            .collect();
+        let mut spans = Vec::new();
+        let mut overlap = Vec::new();
+        partition_overlapping_small_writes(
+            [(0, 32, 1), (56, 60, 2), (112, 160, 3)].into_iter(),
+            &mut writes, 32, 112, &mut overlap, &mut Vec::new(), &mut spans,
+        );
+        assert!(overlap.is_empty());
+        assert_eq!(spans, [(56, 60, 2)]);
+        let mut barriers = Vec::new();
+        build_skip_ranges(&[(1000, 1016)], 1000, &spans, &overlap, &mut barriers);
+        assert_eq!(barriers, [(1000, 1016), (1056, 1060)]);
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 1000, &barriers, 64, 512, 512, &mut blocks);
+        assert_eq!(blocks.iter().map(|b| (b.start, b.end)).collect::<Vec<_>>(), [(32, 48), (64, 112)]);
     }
 
     #[test]

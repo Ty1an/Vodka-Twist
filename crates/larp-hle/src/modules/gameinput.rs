@@ -308,8 +308,8 @@ trait Source: Send {
         false
     }
     /// Overlay the script after sampling host activity. Report its own B even during overlap.
-    fn apply_script(&mut self, _slot_zero: &mut Option<PadState>) -> bool {
-        false
+    fn apply_script(&mut self, pads: &[Option<PadState>; PADS], _keys_down: bool) -> (Option<PadState>, bool) {
+        (pads[0], false)
     }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
@@ -1702,11 +1702,10 @@ impl Hub {
             let pads = samples.map(|sample| sample.map(|(pad, _)| pad));
             let host_ids = samples.map(|sample| sample.map_or(0, |(_, id)| id));
             let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
-            let mut scripted = pads[0];
-            let script_b = source.apply_script(&mut scripted);
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
+            let (scripted, script_b) = source.apply_script(&pads, !keys.is_empty());
             (pads, host_ids, ps_slots, keys, scripted, script_b)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);

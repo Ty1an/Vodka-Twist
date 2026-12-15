@@ -461,6 +461,13 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
     let mut active = std::collections::BinaryHeap::new();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        // A batch can miss copy_stream's ordered fast path simply because
+        // multiple producers supplied disjoint ranges in a different order.
+        // Once sorted, these need no last-writer sweep or heap allocation.
+        if buffer.windows(2).all(|pair| pair[0].3 <= pair[1].1) {
+            spans.extend(buffer.iter().map(|&(_, from, copy, to)| CopySpan { copy, from, to }));
+            continue;
+        }
         let mut next = buffer.iter().peekable();
         let mut at = buffer[0].1;
         loop {
@@ -498,6 +505,40 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
 #[cfg(test)]
 mod copy_span_tests {
     use super::copy_spans;
+
+    #[test]
+    fn shuffled_disjoint_and_overlapping_buffers_match_sequential_writes() {
+        let mut seed = 17u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        for _ in 0..128 {
+            let mut uploads = Vec::new();
+            for i in 0..64 {
+                uploads.push((0, i * 4, u64::from(random() % 5)));
+                uploads.push((1, u64::from(random() % 224), u64::from(random() % 33)));
+                uploads.push((2, i * 4, 4));
+            }
+            for i in (1..uploads.len()).rev() {
+                uploads.swap(i, random() as usize % (i + 1));
+            }
+            let mut expected = [[None; 256]; 3];
+            let mut actual = expected;
+            for (i, &(buffer, start, len)) in uploads.iter().enumerate() {
+                expected[buffer][start as usize..(start + len) as usize].fill(Some(i));
+            }
+            let mut previous = (0, 0);
+            for span in copy_spans(uploads.iter().copied()) {
+                let (buffer, start, len) = uploads[span.copy];
+                assert!(previous <= (buffer, span.from));
+                assert!(start <= span.from && span.from < span.to && span.to <= start + len);
+                previous = (buffer, span.to);
+                actual[buffer][span.from as usize..span.to as usize].fill(Some(span.copy));
+            }
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn batches_match_uploads_applied_in_order() {
@@ -2210,6 +2251,22 @@ fn indirect_budget_only_maps_counters_for_diagnostics() {
     assert!(list.deferred().budget_zeroed);
     list.close();
     submit();
+    let prior = list.card_budget.get().unwrap().as_ref().unwrap().as_raw();
+    drop(list);
+    // This test runs in isolation. A new list must zero a recycled budget
+    // even if its previous owner also copied out diagnostic counters.
+    let replacement = device.new_list().unwrap();
+    assert_eq!(replacement.budget_with_notes(false), Some(address));
+    assert_eq!(replacement.card_budget.get().unwrap().as_ref().unwrap().as_raw(), prior);
+    assert!(replacement.deferred().budget_zeroed);
+    assert!(replacement.budget.get().is_none());
+    let other = device.new_list().unwrap();
+    assert_ne!(other.budget_with_notes(false).unwrap(), address);
+    other.close();
+    replacement.close();
+    device.execute(&[&replacement, &other]);
+    // SAFETY: execute waited for the graphics queue and the host owns its fence.
+    assert_ne!(unsafe { device.fences[crate::queues::GRAPHICS].GetCompletedValue() }, u64::MAX);
 }
 
 #[test]
@@ -3454,9 +3511,8 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them (capped at 64 MiB
-/// so idle `Pool::Bind` scratch never bloats VRAM).
-const SPARE_MOST: u64 = 64 << 20;
+/// Shared limit for idle chunks of both sizes.
+const SPARE_MOST: u64 = 96 << 20;
 
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
@@ -3668,7 +3724,7 @@ struct Spare<T> {
 impl<T> Spare<T> {
     fn new() -> Self {
         // Reserve just the slots, before taking the pool lock. Even when all
-        // 128 MiB is one size, returning a chunk never has to grow a stack.
+        // spare space is one size, returning a chunk never has to grow a stack.
         Spare {
             first: Vec::with_capacity((SPARE_MOST / SCRATCH_FIRST) as usize),
             full: Vec::with_capacity((SPARE_MOST / SCRATCH_CHUNK) as usize),
@@ -4689,6 +4745,8 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// The heap pass runs at most once per list. Its shared holds survive until reset.
+    heap_reads: Option<std::sync::Arc<HeapReads>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4744,51 +4802,60 @@ struct Deferred {
     ends_at_write: bool,
 }
 
-/// Batched handle for deferring multiple buffer refreshes / owned holds under one
-/// [`HostList::deferred`] lock acquisition.
-pub(crate) struct DeferredRefreshBatch<'a> {
-    deferred: &'a mut Deferred,
-    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
+type HeapSpans = std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>;
+
+/// Owned copies only need a lifetime and a queue dependency. Share both
+/// across lists until the heap's published membership or bounds change.
+pub(crate) struct HeapReads {
+    spans: HeapSpans,
+    held: FastSet<usize>,
+    /// Indices needing a fresh upload-lock check or a refresh on every pass.
+    work: Vec<usize>,
 }
 
-impl DeferredRefreshBatch<'_> {
-    #[inline]
-    pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
-        let len = len.min(shadow.left(address)) as usize;
-        let address = address as usize;
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if self.deferred.refreshed.insert(key) {
-            self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
-        }
-    }
-
-    #[inline]
-    pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[held_lately_slot(copy)];
-        if lately.load(Ordering::Relaxed) == copy {
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
-            return;
-        }
-        let first = match self.deferred.copies_held.entry(copy) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(shadow.clone());
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        lately.store(copy, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
+impl HeapReads {
+    pub(crate) fn for_spans(cache: &mut Option<std::sync::Arc<Self>>, spans: &HeapSpans) -> std::sync::Arc<Self> {
+        use std::sync::Arc;
+        if let Some(reads) = cache.as_ref()
+            && Arc::ptr_eq(&reads.spans, spans)
         {
-            use crate::descriptor::host::drawstat;
-            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
+            return reads.clone();
         }
-        let _ = first;
+        let mut held = FastSet::with_capacity_and_hasher(spans.len(), FastHash::default());
+        let mut work = Vec::new();
+        for (i, (shadow, ..)) in spans.iter().enumerate() {
+            if !shadow.only_held() {
+                work.push(i);
+            } else if !cfg!(feature = "diagnostics") {
+                // Diagnostics performs individual owned_use calls for ring and feed tracking.
+                held.insert(Arc::as_ptr(shadow) as usize);
+                if shadow.has_uploaded() {
+                    work.push(i);
+                }
+            }
+        }
+        let reads = Arc::new(Self { spans: spans.clone(), held, work });
+        *cache = Some(reads.clone());
+        reads
     }
 }
 
 impl Deferred {
+    fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.refreshed.insert(key) {
+            self.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+    }
+
+    fn note_open_use(&mut self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
+        if self.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+            return false;
+        }
+        self.open_uses.push(object.clone());
+        true
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -4828,6 +4895,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            heap_reads,
             held,
             refreshed,
             textures,
@@ -4856,6 +4924,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        *heap_reads = None;
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5513,6 +5582,9 @@ impl Touch {
                         }
                         _ => {}
                     }
+                }
+                if let Some(reads) = &deferred.heap_reads {
+                    t.held.extend(reads.held.iter().copied());
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
@@ -12380,10 +12452,20 @@ impl Host {
     }
 }
 
+// Only destroyed lists give up their counter buffer. Reset and replay keep
+// the same address. A 64 KiB allocation per buffer bounds this pool at 4 MiB.
+static SPARE_BUDGETS: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
 impl Drop for HostList {
     fn drop(&mut self) {
         self.finish_pending_close();
         return_card_constants(&self.card_constants);
+        if let Some(Some(buffer)) = self.card_budget.take() {
+            let mut spare = SPARE_BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.len() < 64 {
+                spare.push(buffer);
+            }
+        }
     }
 }
 
@@ -13340,6 +13422,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.heap_reads.is_none()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -13630,20 +13713,28 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
-        let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len, ask));
-        }
+        self.deferred().refresh(shadow, address, len, ask);
     }
 
-    /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
-    pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
+    pub(crate) fn defer_heap_reads(&self, reads: std::sync::Arc<HeapReads>) {
         let mut deferred = self.deferred();
-        let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
-        f(&mut batch);
+        for &i in &reads.work {
+            let (shadow, from, to) = &reads.spans[i];
+            if shadow.only_held() {
+                if let Some(object) = shadow.open_upload() {
+                    deferred.note_open_use(object);
+                }
+            } else {
+                // Unwatched title memory can change even when the descriptors did not.
+                let len = to - from;
+                let ask = Ask::sized(Who::HeapViews, len);
+                deferred.refresh(shadow, *from as usize, len.min(shadow.left(*from)) as usize, ask);
+            }
+        }
+        if !reads.held.is_empty() {
+            assert!(deferred.heap_reads.is_none(), "only one heap pass per list");
+            deferred.heap_reads = Some(reads);
+        }
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -13963,7 +14054,20 @@ impl HostList {
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        if let Some(buffer) = SPARE_BUDGETS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(buffer);
+        }
+        // zero_card_budget initializes all ten words before the first use.
+        let host = host()?;
+        let buffer = crate::heaps::buffer(
+            &host.device,
+            crate::heaps::Kind::Card,
+            Pool::Bind,
+            256,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+        .or_else(|| host.uav_buffer(Pool::Bind, 256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -14092,12 +14196,9 @@ impl HostList {
     /// write lock on it is open: noted once per object, and counted.
     /// Whether this was the list's first such use of it.
     pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
-        let mut d = self.deferred();
-        if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+        if !self.deferred().note_open_use(object) {
             return false;
         }
-        d.open_uses.push(object.clone());
-        drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
         true
@@ -14147,6 +14248,9 @@ impl HostList {
             false
         } else {
             let mut deferred = self.deferred();
+            if deferred.heap_reads.as_ref().is_some_and(|reads| reads.held.contains(&copy)) {
+                return false;
+            }
             let first = match deferred.copies_held.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(shadow.clone());
@@ -14632,7 +14736,9 @@ impl Batch {
             if !PARALLEL {
                 PREPARING[0].fetch_add(us, Ordering::Relaxed);
             }
-            bytes.fetch_add(copied as u64, Ordering::Relaxed);
+            if copied != 0 {
+                bytes.fetch_add(copied as u64, Ordering::Relaxed);
+            }
             us
         };
         let Gathered { shadow, from, to, .. } = &gathered;
@@ -14688,7 +14794,7 @@ impl Batch {
         });
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -15622,7 +15728,7 @@ impl Meter {
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 total interval {} us",
+                 total interval {} us, over 30 FPS budget {}, over 45 FPS budget {}",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -15633,6 +15739,8 @@ impl Meter {
                 at(&steps, 0.95),
                 at(&steps, 1.0),
                 times.iter().map(|&us| u64::from(us)).sum::<u64>(),
+                times.len() - times.partition_point(|&us| us <= 1_000_000 / 30),
+                times.len() - times.partition_point(|&us| us <= 1_000_000 / 45),
             );
         }
         times.clear();
@@ -16246,6 +16354,13 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            for plane in &over {
+                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                read.extend(there);
+                unread.extend(from);
+            }
+            crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !over.is_empty();
@@ -16261,32 +16376,23 @@ impl Host {
             let sl_warped = crate::dlssfg::take_streamline_warped();
             let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
-                    let mut work = crate::framewarp::WarpWork::default();
-                    let target = crate::framewarp::record_warp(
+                    let res = crate::framewarp::record_warp(
                         self,
                         list,
-                        shown,
+                        texture,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
                         size,
                         format,
                         &fw_in,
-                        crate::framewarp::WarpPath::Direct,
-                        &mut work,
+                        None,
                     );
-                    let res = target.and_then(|_| work.output.clone());
-                    copy.hold(Box::new((fw_in.depth, work)));
+                    copy.hold(Box::new(fw_in.depth));
                     res
                 })
             } else {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
             list.CopyResource(&back, copy_src);
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
@@ -19213,6 +19319,20 @@ mod removal_report_tests {
     }
 
     #[test]
+    fn deferred_open_uses_are_unique_per_object_and_recording() {
+        use crate::bufobj::{Heap, Object};
+        let make = || Object::new(4096, 256, 0, 0, Heap::Coherent, true, false);
+        let object = make();
+        let mut deferred = Deferred::default();
+        assert!(deferred.note_open_use(&object));
+        assert!(!deferred.note_open_use(&object));
+        assert!(deferred.note_open_use(&make()));
+        assert_eq!(deferred.open_uses.len(), 2);
+        deferred.clear();
+        assert!(deferred.note_open_use(&object));
+    }
+
+    #[test]
     fn deferred_gpu_write_ranges_preserve_gaps_and_reset() {
         let mut deferred = Deferred::default();
         for (address, len) in [(40, 8), (12, 4), (8, 4), (10, 2), (24, 0), (32, 12)] {
@@ -19279,6 +19399,48 @@ mod removal_report_tests {
         // A GPU store changes the same four bytes before the next padded read.
         assert_eq!(read(true, 2, 4), (2, vec![Barrier::Dest, Barrier::Uav]));
         assert_eq!(read(true, 3, 0), (2, vec![Barrier::Dest]));
+    }
+
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and registered upload object"]
+    fn shared_heap_reads_track_new_uploads_and_keep_old_lists_alive() {
+        use std::sync::Arc;
+        let device = host().expect("D3D12 host");
+        crate::shadow::first_upload_tests::with_object(|bytes| {
+            let addr = bytes.as_ptr() as u64;
+            let shadow = crate::shadow::find(addr, 4).unwrap();
+            let object = crate::bufobj::at(addr as usize).unwrap();
+            let key = Arc::as_ptr(&shadow) as usize;
+            let spans: HeapSpans = Arc::from([(shadow.clone(), addr, addr + 4)]);
+            let mut cache = None;
+            let first = device.new_list().unwrap();
+            let second = device.new_list().unwrap();
+            let reads = HeapReads::for_spans(&mut cache, &spans);
+            let weak = Arc::downgrade(&reads);
+            first.defer_heap_reads(reads);
+            assert!(first.take_open_uses().is_empty());
+            assert!(!first.hold_copy(&shadow));
+            assert!(first.deferred().copies_held.is_empty());
+
+            crate::bufobj::lock_opened(&object);
+            second.defer_heap_reads(HeapReads::for_spans(&mut cache, &spans));
+            assert!(crate::bufobj::lock_closing(&object));
+            let uses = second.take_open_uses();
+            assert_eq!(uses.len(), 1);
+            assert!(Arc::ptr_eq(&object, &uses[0]));
+            assert_eq!(weak.strong_count(), 3);
+
+            let empty = HeapReads::for_spans(&mut cache, &Arc::from([]));
+            assert!(empty.held.is_empty());
+            for list in [&first, &second] {
+                assert!(Touch::of(&[list], None, &PreludeNotes::default(), 0).held.contains(&key));
+                list.close();
+                list.release();
+                assert!(list.deferred().heap_reads.is_none());
+            }
+            assert!(weak.upgrade().is_none());
+        });
     }
 
     #[cfg(windows)]
@@ -19459,4 +19621,101 @@ mod removal_report_tests {
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
     }
+}
+
+impl HostList {
+    /// Behind the first half of a barrier of the title's that takes the
+    /// subresources `sub` of `copy`, a texture in the alias pool's heap,
+    /// into unordered access with a discard (`crate::barriers`
+    /// `title_groups`, which has them where a copy writes them): each is
+    /// set to zero from a buffer of zeros ([`Host::texture_zeros`]). What the
+    /// title's shaders then read without having written it is zero, not
+    /// the bytes of the resource the texture shares its memory with.
+    pub(crate) fn zero(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, _sub: [u32; 6]) {
+        let Some(host) = host() else { return };
+        debug_assert_eq!(copy.shape(), [1, 1, 1]);
+        // SAFETY: a plain query on a live texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        crate::cardzones::own(self, "layer: zeros behind a discard");
+        {
+            let index = 0u32;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0;
+            // SAFETY: a plain query of the device.
+            unsafe {
+                host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
+            }
+            if bytes == 0 || bytes > 16 << 20 { return; }
+            let Some(zeros) = host.texture_zeros(bytes) else { return };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&zeros) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            // SAFETY: an open list, a live texture the list holds
+            // (`HostList::stated`) and a buffer that is never let go.
+            unsafe { self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+
+        }
+    }
+
+}
+impl Host {
+    /// A device-local buffer of at least `bytes` zeros, the source of the
+    /// copies that zero a texture ([`HostList::zero`]; [`Host::zeros`] is
+    /// too short for a subresource in one copy), counted with the
+    /// textures: committed, which D3D12 makes zeroed, and written by
+    /// nothing. Made at the first ask, 1 MiB or more, and a larger one
+    /// when one is asked for; none is let go, since lists recorded with
+    /// each may be in the air.
+    fn texture_zeros(&self, bytes: u64) -> Option<ID3D12Resource> {
+        static ZEROS: std::sync::Mutex<Vec<(u64, ID3D12Resource)>> = std::sync::Mutex::new(Vec::new());
+        let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, buffer)) = zeros.iter().find(|(size, _)| *size >= bytes) {
+            return Some(buffer.clone());
+        }
+        let size = bytes.next_power_of_two().max(1 << 20);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a device-local buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        };
+        match (made, buffer) {
+            (Ok(()), Some(buffer)) => {
+                crate::hostmem::committed(Pool::Textures, &heap, &buffer);
+                note_buffer("zeros", &buffer, size);
+                zeros.push((size, buffer.clone()));
+                Some(buffer)
+            }
+            (made, _) => {
+                tracing::warn!(error = ?made.err(), size, "host buffers: no buffer of zeros");
+                None
+            }
+        }
+    }
+
 }

@@ -526,7 +526,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
         for &at in &host_pointers {
-            picks.entry(at).or_insert_with(Picks::default);
+            picks.entry(at).or_default();
         }
     }
     drop(heaps);
@@ -3019,8 +3019,14 @@ struct Span<T = crate::shadow::Shadow> {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, HeapPicks>>> =
     std::sync::Mutex::new(None);
+
+#[derive(Default)]
+struct HeapPicks {
+    picks: Picks,
+    reads: Option<std::sync::Arc<crate::host::HeapReads>>,
+}
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
@@ -5744,7 +5750,7 @@ impl State {
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-        let picks = kept
+        let HeapPicks { picks, reads } = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
@@ -5908,34 +5914,14 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
+        let reads = crate::host::HeapReads::for_spans(reads, &spans);
         drop(kept);
-        // The pass itself is gated to once per frame above, so every copy's
-        // span is already refreshed at most once a frame (including unwatched
-        // memory, which must be refreshed every frame so streamed geometry is
-        // never drawn from stale buffers).
-        let needs_owned_use = |shadow: &crate::shadow::Shadow| {
-            cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
-        };
-        let mut held_fallback = false;
-        list.defer_refresh_batch(|batch| {
-            for (shadow, from, to) in spans.iter() {
-                if shadow.only_held() {
-                    if needs_owned_use(shadow) {
-                        held_fallback = true;
-                    } else {
-                        batch.hold_plain(shadow);
-                    }
-                } else {
-                    let len = to - from;
-                    batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
-                }
-            }
-        });
-        if held_fallback {
-            for (shadow, from, to) in spans.iter() {
-                if shadow.only_held() && needs_owned_use(shadow) {
-                    shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-                }
+        list.defer_heap_reads(reads);
+        // Diagnostic counters and ring tracking may lock the list again.
+        #[cfg(feature = "diagnostics")]
+        for (shadow, from, to) in spans.iter() {
+            if shadow.only_held() {
+                shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
         }
         pass.finish();
@@ -11742,8 +11728,8 @@ mod tests {
         {
             let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
             let picks = guard.get_or_insert_with(Default::default);
-            picks.insert(gone, Picks::default());
-            picks.insert(kept, Picks::default());
+            picks.insert(gone, HeapPicks::default());
+            picks.insert(kept, HeapPicks::default());
         }
 
         forget_heap_at(gone);

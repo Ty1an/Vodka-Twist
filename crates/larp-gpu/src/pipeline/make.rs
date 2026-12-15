@@ -616,6 +616,9 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if keep_preload && made.is_some() && self.preload_tier() == TIER_PREDICTED {
+                tracing::debug!(key = self.key(), "pipeline: retained prediction");
+            }
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
@@ -1603,6 +1606,11 @@ fn cut_limit<'a>(
 ) -> usize {
     match (stages.next(), stages.next(), stages.next()) {
         (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
+        // A first camera turn spent 3.85 s creating this shadow pipeline.
+        // Allow its zero-target variants to use the reserved slots.
+        (Some(("mesh", "7f114418fe9ae617")), Some(("pixel", "790b97ccee50deee")), None)
+        | (Some(("pixel", "790b97ccee50deee")), Some(("mesh", "7f114418fe9ae617")), None)
+            if zero_targets() => CUT_LIMIT,
         (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
         (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
         _ => 0,
@@ -3900,6 +3908,11 @@ mod tests {
         assert!(!matches(&[("mesh", vertex.1), pixel]));
         assert!(!matches(&[vertex, ("pixel", "84115dd138edbac6")]));
         assert!(!matches(&[vertex, pixel, mesh]));
+        let shadow = ("mesh", "7f114418fe9ae617");
+        let mask = ("pixel", "790b97ccee50deee");
+        assert!(matches(&[shadow, mask]) && matches(&[mask, shadow]));
+        assert_eq!(cut_limit([shadow, mask].into_iter(), || false), 0);
+        assert!(!matches(&[shadow, pixel]) && !matches(&[shadow, mask, mesh]));
     }
 
     #[test]

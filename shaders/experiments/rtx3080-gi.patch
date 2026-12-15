@@ -1,0 +1,20 @@
+--- a/shaders/replace/2dc364df5d3278b8.compute.hlsl
++++ b/shaders/replace/2dc364df5d3278b8.compute.hlsl
+@@ -14,7 +14,7 @@
+ // - Native [WaveSize(32)] [numthreads(8, 4, 1)] (1 exact Ampere wave per thread group).
+ // - Collapses 3x duplicated probe-grid reservoir loops (~900 IR insts) into a single unified 6-pass loop
+ //   with loop-invariant grid/depth/shift terms hoisted outside.
+-// - Collapses 3x duplicated 27-FMad L2 SH evaluators (~600 IR insts) into a single unified [loop] evaluator.
++// - Collapses 3x duplicated 27-FMad L2 SH evaluators (~600 IR insts) into one unrolled evaluator.
+ // - Collapses 2x duplicated octahedral specular probe atlas samplers into one [loop] sharing the probe
+ //   tangent basis, tile coordinates, and atlas metadata.
+ // - Coalesces tab1 descriptor table loads and buffer loads (giBuf, cbMain, probeBuf).
+@@ -509,7 +509,7 @@
+     float  shWSum     = 0.0f;
+     float3 fallbackSh = 0.0f;
+ 
+-    [loop]
++    [unroll]
+     for (uint k = 0u; k < 5u; ++k)
+     {
+         bool isFallback = (k == 4u);

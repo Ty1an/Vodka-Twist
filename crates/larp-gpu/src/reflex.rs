@@ -421,7 +421,17 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn latency_trace() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_LATENCY_TRACE").as_deref() == Ok("1"))
+}
+
 fn mark(api: Backend, frame: u64, kind: Kind) {
+    // Match by frame ID offline. Loading screens and abandoned ticks can leave
+    // markers unpaired. PresentEnd is a CPU handoff, not a display timestamp.
+    if latency_trace() && matches!(kind, Kind::SimulationStart | Kind::SubmitStart | Kind::PresentEnd) {
+        tracing::info!(frame, marker = kind as u32, ns = crate::framewarp::now_ns(), "Reflex timing");
+    }
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
         Backend::Nvapi(api) => {

@@ -163,6 +163,7 @@ const K_COPY: u8 = 3;
 #[derive(Default)]
 struct Summary {
     weight: u64,
+    hosts: usize,
     /// A step that may write title memory anywhere.
     run: bool,
     /// What its steps read: (copy for a refresh, else 0; from; to; kind).
@@ -183,14 +184,15 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(
-    hosts: &[&super::HostList],
+fn summary<'a>(
+    hosts: impl Iterator<Item = &'a super::HostList>,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
     textures: &mut TextureWrites,
 ) -> Summary {
     use super::Step;
     let mut s = Summary::default();
     for h in hosts {
+        s.hosts += 1;
         let d = h.deferred();
         // HostList::wrote would lock again and clone every host texture.
         textures.extend(d.wrote.keys().copied());
@@ -254,10 +256,15 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn take(&mut self, summaries: &[Summary]) {
+    fn take(&mut self, summaries: &[Summary], rest: &[Summary]) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, writes());
+        // Only a later title write can conflict with a prefix read.
+        // As the cut advances the suffix can only shrink.
+        if !rest.iter().any(|s| !s.title_writes.is_empty()) {
+            return;
+        }
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
@@ -314,7 +321,6 @@ enum Cuts {
 
 struct Plan {
     cuts: Cuts,
-    hosts: Vec<usize>,
     summaries: Vec<Summary>,
 }
 
@@ -357,17 +363,15 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
-        return Plan { cuts: Cuts::Fallback, hosts: Vec::new(), summaries: Vec::new() };
+        return Plan { cuts: Cuts::Fallback, summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
     let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)), &mut textures);
+    let sums: Vec<Summary> = lists.iter().map(|&list| {
+        let mut summary = summary(crate::list::host_lists_of(list), Some((&written, &by_copy)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
@@ -378,7 +382,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
     let cuts = cut_bounds_with(&sums, parts(), threshold, || {
         crate::copyback::buffers::will_copy(&textures)
     });
-    Plan { cuts, hosts: counts, summaries: sums }
+    Plan { cuts, summaries: sums }
 }
 
 #[cfg(test)]
@@ -419,7 +423,7 @@ fn cut_bounds_with(
         if weight < total >> remaining {
             continue;
         }
-        prefix.take(&sums[covered..j]);
+        prefix.take(&sums[covered..j], &sums[j..]);
         covered = j;
         match rest_reason(&prefix, &sums[j..]) {
             None => {
@@ -524,7 +528,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         let mut run_ends = Vec::with_capacity(groups);
         let mut at = 0;
         for g in 0..groups {
-            at += plan.hosts[bounds[g]..bounds[g + 1]].iter().sum::<usize>();
+            at += plan.summaries[bounds[g]..bounds[g + 1]].iter().map(|s| s.hosts).sum::<usize>();
             run_ends.push(at);
         }
         if at == order.len() && order.iter().enumerate().all(|(i, &o)| i == o) {
@@ -683,7 +687,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         // Check against this group's actual write ranges, including
         // the card copies that preparation added.
         let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
+        p.take(&call.summaries[call.bounds[g]..end], rest);
         let more: Vec<(usize, usize, usize)> = back
             .iter()
             .flat_map(|(s, r)| {
@@ -693,8 +697,10 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             .chain(backs.iter().map(|&(a, b)| (0, a, b)))
             .chain(super::closed_in_line(closed))
             .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
+        if !more.is_empty() {
+            super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
+            super::join_copy_ranges(&mut p.by_copy, more);
+        }
         if let Some(why) = rest_reason(&p, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
@@ -821,15 +827,29 @@ mod tests {
     }
 
     #[test]
+    fn read_only_suffix_still_checks_earlier_gpu_writes() {
+        let mut prefix = Prefix::default();
+        let earlier = Summary {
+            reads: vec![(1, 10, 20, K_REFRESH)],
+            writes: vec![(1, 30, 40)],
+            ..Summary::default()
+        };
+        let later = Summary { reads: vec![(2, 31, 39, K_REFRESH)], ..Summary::default() };
+        prefix.take(&[earlier], std::slice::from_ref(&later));
+        assert!(prefix.read.is_empty());
+        assert_eq!(rest_reason(&prefix, &[later]), Some(CUT_READ_REFRESH));
+    }
+
+    #[test]
     fn rejects_a_cut_with_a_dependency_in_either_direction() {
         let mut prefix = Prefix::default();
+        let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
         prefix.take(&[Summary {
             reads: vec![(1, 10, 20, K_REFRESH)],
             writes: vec![(1, 30, 40)],
             ..Summary::default()
-        }]);
+        }], std::slice::from_ref(&write));
         assert_eq!(rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
-        let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[write]), Some(CUT_TITLE_WRITE));
         for (kind, reason) in [(K_REFRESH, CUT_READ_REFRESH), (K_FILL, CUT_READ_FILL), (K_HOST, CUT_READ_HOST), (K_COPY, CUT_READ_COPY)] {
             let read = Summary { reads: vec![(2, 35, 45, kind)], ..Summary::default() };

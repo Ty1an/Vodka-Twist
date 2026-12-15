@@ -1,0 +1,11 @@
+# Warm-cache benchmark, times relative to process start. Use a copied save.
+# Confirm the player selection, then sweep the camera without moving the player.
+19s press A 350
+52s stick r 0.56 0
+54s stick r 0 0
+57s stick r -0.56 0
+61s stick r 0 0
+64s stick r 0.56 0
+66s stick r 0 0
+69s stick r 0.76 0
+73s stick r 0 0

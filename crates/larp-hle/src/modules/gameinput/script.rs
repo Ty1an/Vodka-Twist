@@ -4,6 +4,8 @@
 //! host pad there (buttons added, a stick or trigger the script sets taking
 //! its value), or the script's alone with none there. The steps run in the
 //! poll thread, so a reading is made per change of the merged state.
+//! Player input releases the right stick for the rest of the run. Other
+//! steps, including a scheduled confirmation button, still run.
 //!
 //! One step a line, `#` starts a comment:
 //!
@@ -177,10 +179,18 @@ struct Scripted {
     /// A press's release: when, and the button.
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
+    scripted_camera: bool,
     triggers: [Option<f32>; 2],
 }
 
 impl Scripted {
+    fn yield_camera(&mut self) {
+        self.sticks[1] = None;
+        self.pending.retain(|step| !matches!(step.what, What::Stick(1, ..)));
+        self.scripted_camera = false;
+        tracing::info!("input script: camera handed to player");
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
@@ -202,6 +212,10 @@ impl Scripted {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
         };
+        // Most polls have nothing due. Keep the pending buffer in place.
+        if !self.pending.iter().any(due) {
+            return;
+        }
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
@@ -249,10 +263,16 @@ impl Source for Scripted {
     fn pad_is_playstation(&self, slot: usize) -> bool {
         self.host.pad_is_playstation(slot)
     }
-    fn apply_script(&mut self, slot_zero: &mut Option<PadState>) -> bool {
+    fn apply_script(&mut self, pads: &[Option<PadState>; super::PADS], keys_down: bool) -> (Option<PadState>, bool) {
+        // Check the physical samples before overlaying our own button and
+        // stick values. Mouse and native HID activity also set last_input.
+        if self.scripted_camera
+            && (keys_down || super::last_input().is_some() || pads.iter().flatten().any(PadState::pressed))
+        {
+            self.yield_camera();
+        }
         self.advance();
-        *slot_zero = Some(self.over(slot_zero.unwrap_or_default()));
-        self.buttons & B != 0
+        (Some(self.over(pads[0].unwrap_or_default())), self.buttons & B != 0)
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
@@ -329,6 +349,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                scripted_camera: steps.iter().any(|step| matches!(step.what, What::Stick(1, ..))),
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),
@@ -340,5 +361,53 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Idle;
+
+    impl Source for Idle {
+        fn pad(&mut self, _: usize) -> Option<(PadState, u32)> { None }
+        fn keys(&mut self) -> Vec<super::super::KeyState> { Vec::new() }
+        fn rumbler(&self) -> super::super::Rumbler { Box::new(|_, _| {}) }
+    }
+
+    fn sweep() -> Scripted {
+        Scripted {
+            host: Box::new(Idle),
+            started: Instant::now(),
+            pending: parse("0s down A\n0s stick r 0.56 0\n10s stick r -1 0\n12s stick r 0 0").unwrap(),
+            buttons: 0,
+            releases: Vec::new(),
+            sticks: [None; 2],
+            scripted_camera: true,
+            triggers: [None; 2],
+        }
+    }
+
+    #[test]
+    fn taking_control_mid_turn_preserves_physical_stick_and_skips_later_turns() {
+        let mut run = sweep();
+        run.advance();
+        assert_eq!(run.over(PadState::default()).right_x, 0.56);
+        let mut pads = [None; super::super::PADS];
+        pads[0] = Some(PadState { right_x: -0.7, right_y: 0.4, ..Default::default() });
+        let pad = run.apply_script(&pads, false).0.unwrap();
+        assert_eq!((pad.right_x, pad.right_y, pad.buttons), (-0.7, 0.4, A));
+        assert!(run.pending.is_empty());
+        pads[0] = None;
+        assert_eq!(run.apply_script(&pads, false).0.unwrap().right_x, 0.0);
+    }
+
+    #[test]
+    fn keyboard_before_first_turn_keeps_confirmation_only() {
+        let mut run = sweep();
+        let pad = run.apply_script(&[None; super::super::PADS], true).0.unwrap();
+        assert_eq!(pad, PadState { buttons: A, ..Default::default() });
+        assert!(run.pending.is_empty());
     }
 }
